@@ -795,6 +795,8 @@ class Qwen35VLBridge(MegatronModelBridge):
                     f"language_model.mtp.layers.{mtp_layer}.final_layernorm.weight": "mtp.norm.weight",
                     f"language_model.mtp.layers.{mtp_layer}.transformer_layer.mlp.router.weight": f"mtp.layers.{mtp_layer}.mlp.gate.weight",
                     f"language_model.mtp.layers.{mtp_layer}.transformer_layer.pre_mlp_layernorm.weight": f"mtp.layers.{mtp_layer}.post_attention_layernorm.weight",
+                    # Dense MLP pre-MLP layernorm (fused inside the MLP column parallel linear)
+                    f"language_model.mtp.layers.{mtp_layer}.transformer_layer.mlp.linear_fc1.layer_norm_weight": f"mtp.layers.{mtp_layer}.post_attention_layernorm.weight",
                     f"language_model.mtp.layers.{mtp_layer}.transformer_layer.self_attention.linear_qkv.layer_norm_weight": f"mtp.layers.{mtp_layer}.input_layernorm.weight",
                     f"language_model.mtp.layers.{mtp_layer}.transformer_layer.self_attention.q_layernorm.weight": f"mtp.layers.{mtp_layer}.self_attn.q_norm.weight",
                     f"language_model.mtp.layers.{mtp_layer}.transformer_layer.self_attention.k_layernorm.weight": f"mtp.layers.{mtp_layer}.self_attn.k_norm.weight",
@@ -811,10 +813,17 @@ class Qwen35VLBridge(MegatronModelBridge):
                             k=f"mtp.layers.{mtp_layer}.self_attn.k_proj.weight",
                             v=f"mtp.layers.{mtp_layer}.self_attn.v_proj.weight",
                         ),
+                        # Dense MLP mappings for MTP layers (used by non-MoE models like Qwen3.5-9B).
+                        # Megatron dense MLP uses mlp.linear_fc1 (gate+up), mlp.linear_fc2 (down),
+                        # and mlp.linear_fc1.layer_norm (pre-MLP layernorm).
                         GatedMLPMapping(
-                            megatron_param=f"language_model.mtp.layers.{mtp_layer}.transformer_layer.linear_fc1.weight",
+                            megatron_param=f"language_model.mtp.layers.{mtp_layer}.transformer_layer.mlp.linear_fc1.weight",
                             gate=f"mtp.layers.{mtp_layer}.mlp.gate_proj.weight",
                             up=f"mtp.layers.{mtp_layer}.mlp.up_proj.weight",
+                        ),
+                        AutoMapping(
+                            megatron_param=f"language_model.mtp.layers.{mtp_layer}.transformer_layer.mlp.linear_fc2.weight",
+                            hf_param=f"mtp.layers.{mtp_layer}.mlp.down_proj.weight",
                         ),
                     ]
                 )
