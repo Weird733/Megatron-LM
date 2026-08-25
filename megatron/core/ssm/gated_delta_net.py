@@ -27,7 +27,7 @@ from megatron.core.ssm.mamba_context_parallel import (
     _redo_attention_load_balancing,
     _undo_attention_load_balancing,
 )
-from megatron.core.tensor_parallel import get_cuda_rng_tracker
+from megatron.core.tensor_parallel import all_to_all, get_cuda_rng_tracker
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import MegatronModule
@@ -309,25 +309,23 @@ class GatedDeltaNet(MegatronModule):
             ), "Packed sequence does not support deterministic mode."
 
             # Resolve cu_seqlens with alignment padding handling.
-            cu_seqlens_q = self._resolve_cu_seqlens(
+            cu_seqlens_q, seq_lengths_list = self._resolve_cu_seqlens(
                 packed_seq_params.cu_seqlens_q_padded,
                 packed_seq_params.cu_seqlens_q,
                 seq_len,
                 "cu_seqlens_q",
                 cp_size=self.cp_size,
             )
-            cu_seqlens_kv = self._resolve_cu_seqlens(
-                packed_seq_params.cu_seqlens_kv_padded,
-                packed_seq_params.cu_seqlens_kv,
-                seq_len,
-                "cu_seqlens_kv",
-                cp_size=self.cp_size,
+            cu_seqlens_kv = (
+                packed_seq_params.cu_seqlens_kv_padded
+                if packed_seq_params.cu_seqlens_kv_padded is not None
+                else packed_seq_params.cu_seqlens_kv
             )
             assert torch.equal(cu_seqlens_q, cu_seqlens_kv), (
                 "Currently only support cu_seqlens_q equals to cu_seqlens_kv, "
                 f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
             )
-            num_packed_seqs = cu_seqlens_q.shape[0] - 1
+            num_packed_seqs = len(seq_lengths_list)
             assert num_packed_seqs > 0, (
                 "Number of packed sequences must be greater than 0, "
                 f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
@@ -343,25 +341,20 @@ class GatedDeltaNet(MegatronModule):
 
         # CP All to All: CP to HP
         if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
-            unpacked_qkvzba = _unpack_sequence(qkvzba, cu_seqlens_q // self.cp_size, dim=0)
-            outputs = []
-            for qkvzba_i in unpacked_qkvzba:
-                qkvzba_i = tensor_a2a_cp2hp(
-                    qkvzba_i,
-                    seq_dim=0,
-                    head_dim=-1,
-                    cp_group=self.pg_collection.cp,
-                    split_sections=[
-                        self.qk_dim_local_tp,
-                        self.qk_dim_local_tp,
-                        self.v_dim_local_tp,
-                        self.v_dim_local_tp,
-                        self.num_value_heads // self.tp_size,
-                        self.num_value_heads // self.tp_size,
-                    ],
-                )
-                outputs.append(qkvzba_i)
-            qkvzba = torch.cat(outputs, dim=0)
+            qkvzba = _thd_a2a_cp2hp(
+                qkvzba,
+                cu_seqlens_q,
+                self.pg_collection.cp,
+                lens=seq_lengths_list,
+                split_sections=[
+                    self.qk_dim_local_tp,
+                    self.qk_dim_local_tp,
+                    self.v_dim_local_tp,
+                    self.v_dim_local_tp,
+                    self.num_value_heads // self.tp_size,
+                    self.num_value_heads // self.tp_size,
+                ],
+            )
         else:
             qkvzba = tensor_a2a_cp2hp(
                 qkvzba,
@@ -489,14 +482,9 @@ class GatedDeltaNet(MegatronModule):
 
         # CP all to all: HP to CP
         if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
-            unpacked_norm_out = _unpack_sequence(norm_out, cu_seqlens_q, dim=0)
-            outputs = []
-            for norm_out_i in unpacked_norm_out:
-                norm_out_i = tensor_a2a_hp2cp(
-                    norm_out_i, seq_dim=0, head_dim=-1, cp_group=self.pg_collection.cp
-                )
-                outputs.append(norm_out_i)
-            norm_out = torch.cat(outputs, dim=0)
+            norm_out = _thd_a2a_hp2cp(
+                norm_out, cu_seqlens_q, self.pg_collection.cp, lens=seq_lengths_list
+            )
         else:
             norm_out = tensor_a2a_hp2cp(
                 norm_out, seq_dim=0, head_dim=-1, cp_group=self.pg_collection.cp
@@ -575,13 +563,19 @@ class GatedDeltaNet(MegatronModule):
     def _resolve_cu_seqlens(
         self, cu_seqlens_padded, cu_seqlens_actual, total_seq_len, name, cp_size: int = 1
     ):
-        """Resolve cu_seqlens for packed sequence all-to-all, handling alignment padding."""
+        """Resolve cu_seqlens for packed sequence all-to-all, handling alignment padding.
+
+        Returns ``(cu_seqlens, seq_lengths)`` — the per-sequence lengths as a
+        plain list, computed from a single device->host copy so the callers'
+        per-layer a2a dispatchers do not re-sync for ``lens``.
+        """
         if cu_seqlens_padded is not None:
             cu_seqlens = cu_seqlens_padded
         else:
             cu_seqlens = cu_seqlens_actual
 
-        total_cu = cu_seqlens[-1].cpu().item()
+        cu_seqlens_cpu = cu_seqlens.cpu()  # one sync; everything below is host-side
+        total_cu = cu_seqlens_cpu[-1].item()
         if total_cu != total_seq_len:
             raise ValueError(
                 f"GDN: {name}[-1]={total_cu} does not match "
@@ -589,14 +583,14 @@ class GatedDeltaNet(MegatronModule):
                 f"({cu_seqlens_padded=}, {cu_seqlens_actual=})."
             )
 
-        seq_lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+        seq_lengths = cu_seqlens_cpu[1:] - cu_seqlens_cpu[:-1]
         if (seq_lengths % cp_size != 0).any():
             raise ValueError(
                 f"All per-sequence lengths in cu_seqlens must be divisible by cp_size={cp_size}, "
                 f"but got lengths: {seq_lengths.tolist()}"
             )
 
-        return cu_seqlens
+        return cu_seqlens, seq_lengths.tolist()
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None, tp_group=None):
         """Provide a sharded state dictionary for distributed checkpointing."""
@@ -859,20 +853,26 @@ def tensor_a2a_cp2hp(
         tensor.dim() == 3
     ), f"tensor_a2a_cp2hp only supports 3-d input tensor for now, but got {tensor.dim()=}"
 
-    # Split first if needed.
+    # Split first if needed. The per-section all-to-alls collapse into a
+    # single one: each section is sharded into cp_size hidden chunks, the
+    # i-th chunk of every section is concatenated into one contiguous block,
+    # and one all-to-all exchanges the blocks. All-to-all is linear so shard
+    # composition and the per-section calls commute; the output hidden layout
+    # stays [sec0/cp, sec1/cp, ...], identical to the per-section path.
     if split_sections is not None:
-        inputs = torch.split(tensor, split_sections, dim=head_dim)
-        outputs = []
-        for x in inputs:
-            x = tensor_a2a_cp2hp(
-                x,
-                seq_dim=seq_dim,
-                head_dim=head_dim,
-                cp_group=cp_group,
-                undo_attention_load_balancing=False,
+        s_in, b_in, h_in = tensor.shape
+        flat = tensor.reshape(-1, h_in)  # [s*b, h]
+        sections = torch.split(flat, split_sections, dim=1)
+        per_rank = [
+            torch.cat(
+                [torch.split(sec, sec.shape[1] // cp_size, dim=1)[i] for sec in sections], dim=1
             )
-            outputs.append(x)
-        tensor = torch.cat(outputs, dim=head_dim)
+            for i in range(cp_size)
+        ]
+        concat_tensor = torch.cat(per_rank, dim=0)
+        tensor = all_to_all(cp_group, concat_tensor).reshape(
+            s_in * cp_size, b_in, h_in // cp_size
+        )
     else:
         tensor = _all_to_all_cp2hp(tensor, cp_group)
 
@@ -926,24 +926,386 @@ def tensor_a2a_hp2cp(
     if redo_attention_load_balancing:
         tensor = _redo_attention_load_balancing(tensor, cp_size)
 
-    # Split first if needed.
+    # Split first if needed. Mirroring tensor_a2a_cp2hp, the per-section
+    # all-to-alls collapse into a single one: the input hidden is already
+    # laid out as [sec0/cp, sec1/cp, ...] (one cp shard per section), so one
+    # all-to-all exchanges the sequence blocks. Every received block then
+    # carries one cp shard of every section; concatenating the shards along
+    # the hidden dimension rebuilds each full section. All-to-all is linear
+    # so this commutes with the per-section calls; the output hidden layout
+    # stays [sec0, sec1, ...], identical to the per-section path.
     if split_sections is not None:
-        inputs = torch.split(tensor, split_sections, dim=head_dim)
-        outputs = []
-        for x in inputs:
-            x = tensor_a2a_hp2cp(
-                x,
-                seq_dim=seq_dim,
-                head_dim=head_dim,
-                cp_group=cp_group,
-                redo_attention_load_balancing=False,
-            )
-            outputs.append(x)
-        tensor = torch.cat(outputs, dim=head_dim)
+        s_in, b_in, h_in = tensor.shape
+        exchanged = all_to_all(cp_group, tensor.reshape(-1, h_in))  # [s*b*cp, h]
+        s_b = s_in // cp_size * b_in
+        blocks = torch.split(exchanged, s_b, dim=0)
+        out_sections = []
+        off = 0
+        for sec_size in split_sections:
+            shards = [blk[:, off : off + sec_size] for blk in blocks]
+            out_sections.append(torch.cat(shards, dim=1))
+            off += sec_size
+        tensor = torch.cat(out_sections, dim=1).reshape(s_in // cp_size, b_in, -1)
     else:
         tensor = _all_to_all_hp2cp(tensor, cp_group)
 
     return tensor
+
+
+####################
+# Merged per-batch all-to-all for THD (correct per-sequence undo/redo)
+####################
+def _thd_chunk_sizes(s, cp_size):
+    """torch.chunk(s, 2*cp_size) chunk size distribution (PyTorch semantics).
+
+    Mirrors ATen: chunk_size = ceil(s / n); each chunk takes chunk_size rows
+    except the last one, and a trailing empty chunk is dropped (which is why
+    the per-seq path raises IndexError when s % ceil(s/(2c)) == 0
+    and s < (2c-1)*ceil(s/(2c))). Returns None when a chunk would be empty.
+    """
+    n = 2 * cp_size
+    chunk_size = (s + n - 1) // n
+    sizes = []
+    start = 0
+    for _ in range(n):
+        sz = min(chunk_size, s - start)
+        if sz <= 0:
+            return None
+        sizes.append(sz)
+        start += sz
+    return sizes
+
+
+def _thd_undo_chunks(x, cp_size):
+    """Per-sequence undo (THD path, cp2hp). Mirrors the non-packed branch of
+    ``_undo_attention_load_balancing`` exactly: chunk into 2*cp_size chunks
+    and reorder [c0, c2, ..., c_{2c-2}, c_{2c-1}, c_{2c-3}, ..., c1] (order
+    [0, 2, 3, 1] for cp=2). NOT the identity permutation — skipping it changes
+    the forward (see the 2026-08-25 loss regression). Same kernels
+    (torch.chunk + cat) as the per-seq path, so empty chunks raise the same
+    IndexError.
+    """
+    n = 2 * cp_size
+    chunks = torch.chunk(x, n, dim=0)
+    order = [2 * i for i in range(cp_size)] + [n - 2 * i - 1 for i in range(cp_size)]
+    return torch.cat([chunks[i] for i in order], dim=0)
+
+
+def _thd_redo_chunks(x, cp_size):
+    """Per-sequence redo (THD path, hp2cp). Mirrors the non-packed branch of
+    ``_redo_attention_load_balancing`` exactly: chunk into 2*cp_size chunks
+    and reorder [c0, c_{2c-1}, c1, c_{2c-2}, ...] (order [0, 3, 1, 2] for
+    cp=2). NOT the identity permutation for cp > 1. Same kernels as the
+    per-seq path, so empty chunks raise the same IndexError.
+    """
+    n = 2 * cp_size
+    chunks = torch.chunk(x, n, dim=0)
+    order = [None] * n
+    order[::2] = range(cp_size)
+    order[1::2] = reversed(range(cp_size, n))
+    return torch.cat([chunks[i] for i in order], dim=0)
+
+
+class _MergedA2aCp2hp(torch.autograd.Function):
+    """Merged CP-to-HP all-to-all with the per-sequence undo semantics.
+
+    One all-to-all replaces the per-sequence loop. The prep (section split +
+    per-rank concatenation) and the exchange are row-wise/linear, so the
+    merged result equals the per-sequence a2a results concatenated. The
+    load-balancing undo is NOT skipped (it is a non-identity row permutation;
+    skipping it broke training, see the 2026-08-25 loss regression): it is
+    applied per sequence with the exact ``_undo_attention_load_balancing``
+    chunk order, and the hand-written backward inverts it with views + cats
+    (no zeros_like/copy per slice — the ZL+TM+Add storms in the profile).
+    """
+
+    @staticmethod
+    def forward(ctx, tensor, lens, cp_group, split_sections):
+        cp_size = cp_group.size()
+        s_in, b_in, h_in = tensor.shape
+        num_sec = len(split_sections)
+        sect = h_in // num_sec if num_sec and h_in % num_sec == 0 else -1
+        vec = (
+            sect > 0
+            and sect % cp_size == 0
+            and all(sz == sect for sz in split_sections)
+        )
+        if vec:
+            # Vectorized section split: hidden is [num_sec, cp_size, sect//cp].
+            flat = tensor.reshape(s_in, b_in, num_sec, cp_size, sect // cp_size)
+            per_rank = flat.permute(3, 0, 1, 2, 4).contiguous()
+            concat_tensor = per_rank.reshape(s_in * cp_size, b_in, h_in // cp_size)
+        else:
+            # Unequal sections: per-section split + per-rank concatenation.
+            flat = tensor.reshape(-1, h_in)
+            sections = torch.split(flat, split_sections, dim=1)
+            concat_tensor = torch.cat(
+                [
+                    torch.cat(
+                        [torch.split(sec, sec.shape[1] // cp_size, dim=1)[i] for sec in sections],
+                        dim=1,
+                    )
+                    for i in range(cp_size)
+                ],
+                dim=0,
+            )
+        exchanged = all_to_all(cp_group, concat_tensor).reshape(
+            s_in * cp_size, b_in, h_in // cp_size
+        )
+
+        # Unpack received blocks into per-sequence rows (identical to the
+        # per-seq loop): each source block is [seq1 share, seq2 share, ...],
+        # so sequence k's post-exchange rows are its s_k rows split across the
+        # cp source blocks.
+        s_w = [s // cp_size for s in lens]
+        blocks = torch.split(exchanged, sum(s_w), dim=0)
+        seq_parts = [[] for _ in lens]
+        off = 0
+        for k, sw in enumerate(s_w):
+            for blk in blocks:
+                seq_parts[k].append(blk[off : off + sw])
+            off += sw
+        # Per-sequence undo (mirrors per-seq tensor_a2a_cp2hp(undo=True)).
+        out_parts = []
+        for k, s in enumerate(lens):
+            seq_rows = torch.cat(seq_parts[k], dim=0)
+            out_parts.append(_thd_undo_chunks(seq_rows, cp_size))
+        out = torch.cat(out_parts, dim=0)
+
+        ctx.vec = vec
+        ctx.lens = lens
+        ctx.cp_group = cp_group
+        ctx.split_sections = split_sections
+        ctx.s_in, ctx.b_in, ctx.h_in = s_in, b_in, h_in
+        return out
+
+    @staticmethod
+    def backward(ctx, d_out):
+        cp_group, lens = ctx.cp_group, ctx.lens
+        cp_size = cp_group.size()
+        b_in, h_in = ctx.b_in, ctx.h_in
+        s_w = [s // cp_size for s in lens]
+        n = 2 * cp_size
+
+        # --- undo backward (per sequence) ---
+        # out = cat over seqs of undo(seq_rows); undo = chunk(2c) + cat in
+        # undo order, so d_seq_rows = cat of the d_out chunks in natural
+        # order (views + one cat — the inverse permutation).
+        d_seq_outs = torch.split(d_out, [s_w[k] * cp_size for k in range(len(lens))], dim=0)
+        d_seq_rows = []
+        for k, s in enumerate(lens):
+            cs = _thd_chunk_sizes(s, cp_size)
+            if cs is None:
+                raise IndexError(f"empty chunk for seq len {s} cp {cp_size}")
+            order = [2 * i for i in range(cp_size)] + [n - 2 * i - 1 for i in range(cp_size)]
+            d_blocks = torch.split(d_seq_outs[k], [cs[o] for o in order], dim=0)
+            pos = [0] * n
+            for i, o in enumerate(order):
+                pos[o] = i
+            d_seq_rows.append(torch.cat([d_blocks[pos[j]] for j in range(n)], dim=0))
+
+        # --- unpack backward ---
+        # out = cat over seqs; per-seq rows partition each received block, so
+        # each block's grad is a cat of the (contiguous) per-seq grad rows.
+        d_blocks = []
+        for j in range(cp_size):
+            d_blocks.append(
+                torch.cat(
+                    [d_seq_rows[k][j * s_w[k] : (j + 1) * s_w[k]] for k in range(len(lens))],
+                    dim=0,
+                )
+            )
+        d_exchanged = torch.cat(d_blocks, dim=0)
+
+        # --- all-to-all backward (reverse comm, equal split) ---
+        d_concat = all_to_all(cp_group, d_exchanged)
+
+        # --- prep backward ---
+        if ctx.vec:
+            d_per_rank = d_concat.reshape(
+                cp_size,
+                ctx.s_in,
+                b_in,
+                len(ctx.split_sections),
+                ctx.h_in // cp_size // len(ctx.split_sections),
+            )
+            d_flat = d_per_rank.permute(1, 2, 3, 0, 4)
+            return d_flat.reshape(ctx.s_in, b_in, h_in), None, None, None
+        # Unequal sections: concat rows = [rank0 block, rank1 ...]; each rank
+        # block = sections concatenated along hidden. The section grad is the
+        # rank pieces in hidden order — one cat of views.
+        d_flat_parts = []
+        for j, sec_w in enumerate(ctx.split_sections):
+            for i in range(cp_size):
+                # d_concat is 3D [S, b, H/cp] (the backward a2a is called on
+                # the 3D d_exchanged), so rank block i = rows [i*s_in : ...].
+                d_rank = d_concat[i * ctx.s_in : (i + 1) * ctx.s_in]
+                h_off = sum(sw // cp_size for sw in ctx.split_sections[:j])
+                d_flat_parts.append(d_rank[:, :, h_off : h_off + sec_w // cp_size])
+        d_flat = torch.cat(d_flat_parts, dim=-1)
+        return d_flat.reshape(ctx.s_in, b_in, h_in), None, None, None
+
+
+class _MergedA2aHp2cp(torch.autograd.Function):
+    """Merged HP-to-CP all-to-all with the per-sequence redo semantics.
+
+    One all-to-all replaces the per-sequence loop. Every rank must end up
+    holding the CP-layout share of each sequence; a single all-to-all only
+    produces those shares for one sequence, so each sequence is reordered
+    (redo — a non-identity permutation for cp > 1 that MUST NOT be skipped,
+    see the 2026-08-25 loss regression) and its share r is concatenated into
+    window r, mirroring the per-seq path. The received blocks are sliced back
+    per sequence, hidden-concatenated in source rank order (cat along hidden,
+    the same [s_i/cp, b, -1] semantics as the per-seq path).
+    """
+
+    @staticmethod
+    def forward(ctx, tensor, lens, cp_group):
+        cp_size = cp_group.size()
+        b_in, h_in = tensor.shape[1], tensor.shape[2]
+        s_w = [s // cp_size for s in lens]
+        # Per-sequence redo + per-window concatenation: window r = each
+        # sequence's redo rows [r*s_w_k : (r+1)*s_w_k], concatenated.
+        redo_seqs = []
+        off = 0
+        for s in lens:
+            redo_seqs.append(_thd_redo_chunks(tensor[off : off + s], cp_size))
+            off += s
+        concat = torch.cat(
+            [
+                torch.cat([rs[r * sc : (r + 1) * sc] for rs, sc in zip(redo_seqs, s_w)], dim=0)
+                for r in range(cp_size)
+            ],
+            dim=0,
+        )
+        exchanged = all_to_all(cp_group, concat)
+
+        blocks = torch.split(exchanged, sum(s_w), dim=0)  # one block per source rank
+        seq_parts = [[] for _ in lens]
+        off = 0
+        for k, sw in enumerate(s_w):
+            for blk in blocks:
+                seq_parts[k].append(blk[off : off + sw])
+            off += sw
+        out = torch.cat(
+            [
+                # cat the per-source shares along hidden (row i of every share)
+                # then reshape — NOT a row concat (per-seq _all_to_all_hp2cp).
+                torch.cat(parts, dim=-1).reshape(s // cp_size, b_in, -1)
+                for s, parts in zip(lens, seq_parts)
+            ],
+            dim=0,
+        )
+
+        ctx.lens = lens
+        ctx.cp_group = cp_group
+        return out
+
+    @staticmethod
+    def backward(ctx, d_out):
+        cp_group, lens = ctx.cp_group, ctx.lens
+        cp_size = cp_group.size()
+        s_w = [s // cp_size for s in lens]
+        n = 2 * cp_size
+        h_in = d_out.shape[2]
+
+        # --- unpack backward ---
+        # out = cat([out[k]]) with out[k] = cat([blk_j[off_k:off_k+sw_k] for j],
+        # dim=-1).reshape; the per-seq regions partition each block, so block
+        # j's grad = cat of the per-seq hidden slices (views).
+        d_seq_rows = torch.split(d_out, s_w, dim=0)
+        d_blocks = []
+        for j in range(cp_size):
+            d_blocks.append(
+                torch.cat(
+                    [
+                        d_seq_rows[k][:, :, j * (h_in // cp_size) : (j + 1) * (h_in // cp_size)]
+                        for k in range(len(lens))
+                    ],
+                    dim=0,
+                )
+            )
+        d_exchanged = torch.cat(d_blocks, dim=0)
+
+        # --- all-to-all backward (reverse comm, equal split) ---
+        d_concat = all_to_all(cp_group, d_exchanged)
+
+        # --- redo backward (per sequence) ---
+        # window r = cat over seqs of share-r rows (s_w_k rows each), so the
+        # per-seq grad rows are slices of d_concat's windows; the redo is the
+        # chunk permutation [0, n-1, 1, n-2, ...], undone with an order/pos
+        # lookup table and cats of views.
+        total_sw = sum(s_w)
+        d_windows = torch.split(d_concat, [total_sw] * cp_size, dim=0)
+        seq_offs = [0]
+        for sw in s_w[:-1]:
+            seq_offs.append(seq_offs[-1] + sw)
+        d_seq_parts = []
+        for k, s in enumerate(lens):
+            sc = s_w[k]
+            d_share = [d_windows[r][seq_offs[k] : seq_offs[k] + sc] for r in range(cp_size)]
+            d_redo = torch.cat(d_share, dim=0)
+            cs = _thd_chunk_sizes(s, cp_size)
+            if cs is None:
+                raise IndexError(f"empty chunk for seq len {s} cp {cp_size}")
+            order = []
+            for i in range(cp_size):
+                order.extend([i, n - 1 - i])
+            d_pieces = torch.split(d_redo, [cs[o] for o in order], dim=0)
+            pos = [0] * n
+            for j, o in enumerate(order):
+                pos[o] = j
+            d_seq_parts.append(torch.cat([d_pieces[pos[i]] for i in range(n)], dim=0))
+        return torch.cat(d_seq_parts, dim=0), None, None
+
+
+def _thd_merged_a2a_cp2hp(tensor, lens, cp_group, split_sections):
+    """Merged CP-to-HP all-to-all for THD packed sequences (one all-to-all
+    instead of one per sequence), with the per-sequence undo applied exactly
+    as in the per-seq path. Used only for cp_size > 1 (cp=1 early-returns in
+    tensor_a2a_cp2hp; undo/redo are identity there).
+
+    The prep/unpack run inside ``_MergedA2aCp2hp`` whose hand-written backward
+    replaces autograd's per-narrow zeros_like/copy expansion (the ZL+TM+Add
+    storms in the profile) with a few cats of contiguous views.
+    """
+    return _MergedA2aCp2hp.apply(tensor, lens, cp_group, split_sections)
+
+
+def _thd_merged_a2a_hp2cp(tensor, lens, cp_group):
+    """Merged HP-to-CP all-to-all for THD packed sequences (one all-to-all
+    instead of one per sequence), with the per-sequence redo applied exactly
+    as in the per-seq path. Used only for cp_size > 1.
+
+    The prep/unpack run inside ``_MergedA2aHp2cp`` whose hand-written backward
+    replaces autograd's per-narrow zeros_like/copy expansion (the ZL+TM+Add
+    storms in the profile) with a few cats of contiguous views.
+    """
+    return _MergedA2aHp2cp.apply(tensor, lens, cp_group)
+
+
+def _thd_a2a_cp2hp(tensor, cu_seqlens, cp_group, split_sections, lens=None):
+    """THD CP-to-HP all-to-all dispatcher (merged per-batch path).
+
+    ``lens`` is optional to avoid the device->host sync when the caller
+    already resolved it. cp=1 mirrors tensor_a2a_cp2hp's early return (undo
+    is the identity permutation there), so the merged path is only entered
+    for cp > 1.
+    """
+    if cp_group.size() == 1:
+        return tensor
+    if lens is None:
+        lens = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+    return _thd_merged_a2a_cp2hp(tensor, lens, cp_group, split_sections)
+
+
+def _thd_a2a_hp2cp(tensor, cu_seqlens, cp_group, lens=None):
+    """THD HP-to-CP all-to-all dispatcher (mirror of _thd_a2a_cp2hp)."""
+    if cp_group.size() == 1:
+        return tensor
+    if lens is None:
+        lens = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+    return _thd_merged_a2a_hp2cp(tensor, lens, cp_group)
 
 
 ####################
@@ -1017,11 +1379,17 @@ def torch_chunk_gated_delta_rule(
     value = attn @ v_beta
     k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
     last_recurrent_state = (
-        torch.zeros(batch_size, num_heads, k_head_dim, v_head_dim).to(value)
+        torch.zeros(
+            batch_size, num_heads, k_head_dim, v_head_dim, dtype=value.dtype, device=value.device
+        )
         if initial_state is None
         else initial_state.to(value)
     )
-    core_attn_out = torch.zeros_like(value)
+    # Every chunk position below is fully overwritten by the loop's direct
+    # assignment (not accumulation), and the padded tail is sliced off before
+    # returning, so no zero-initialization is needed. Avoids a ZerosLike kernel
+    # per call (amplified ~10x under thd packing).
+    core_attn_out = torch.empty_like(value)
     mask = torch.triu(
         torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=1
     )

@@ -790,6 +790,10 @@ def topk_routing_with_score_function(
     # - Logits are converted to fp32 for score functions.
     # - All the intermediate calculations are in fp32.
     # - The final probs are casted to the same dtype as the logits.
+    from relax.utils.training.routing_replay import get_routing_replay_compute_topk
+
+    compute_topk = get_routing_replay_compute_topk(compute_topk)
+
     if score_function == "softmax":
         if use_pre_softmax:
             scores = torch.softmax(logits, dim=-1, dtype=torch.float32)

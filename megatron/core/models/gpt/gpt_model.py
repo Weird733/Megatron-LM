@@ -33,6 +33,7 @@ from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionBlock,
     mtp_on_this_rank,
     process_mtp_loss,
+    roll_tensor,
 )
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import TransformerBlock
@@ -511,6 +512,7 @@ class GPTModel(LanguageModule):
         inference_params: Optional[BaseInferenceContext] = None,
         loss_mask: Optional[Tensor] = None,
         padding_mask: Optional[Tensor] = None,
+        mtp_kwargs: Optional[dict] = {},
         output_processor: Optional[Callable[..., Tensor]] = None,
         output_processor_context: Optional[Any] = None,
     ) -> Tensor:
@@ -593,6 +595,7 @@ class GPTModel(LanguageModule):
             runtime_gather_output=runtime_gather_output,
             extra_block_kwargs=extra_block_kwargs,
             inference_context=inference_context,
+            mtp_kwargs=mtp_kwargs,
             output_processor=output_processor,
             output_processor_context=output_processor_context,
         )
@@ -617,6 +620,7 @@ class GPTModel(LanguageModule):
         runtime_gather_output=None,
         extra_block_kwargs=None,
         inference_context=None,
+        mtp_kwargs=None,
         output_processor=None,
         output_processor_context=None,
     ):
@@ -671,9 +675,30 @@ class GPTModel(LanguageModule):
                 self._decoder_hidden_states_cache = hidden_states
             else:
                 # In training/eval, use the utility function for processing MTP loss/scaling.
+                # When the caller supplies mtp_kwargs["mtp_labels"] (e.g. Relax with
+                # bridge-aligned THD/CP labels), use those as the MTP ground truth:
+                # roll them once (the per-layer shift happens inside process_mtp_loss).
+                mtp_labels = labels
+                if mtp_kwargs is not None and mtp_kwargs.get("mtp_labels", None) is not None:
+                    mtp_labels = mtp_kwargs["mtp_labels"]
+                    mtp_labels, _ = roll_tensor(
+                        mtp_labels,
+                        shifts=-1,
+                        dims=-1,
+                        cp_group=self.pg_collection.cp,
+                        packed_seq_params=packed_seq_params,
+                    )
+                    if loss_mask is not None:
+                        loss_mask, _ = roll_tensor(
+                            loss_mask,
+                            shifts=-1,
+                            dims=-1,
+                            cp_group=self.pg_collection.cp,
+                            packed_seq_params=packed_seq_params,
+                        )
                 hidden_states = process_mtp_loss(
                     hidden_states=hidden_states,
-                    labels=labels,
+                    labels=mtp_labels,
                     loss_mask=loss_mask,
                     output_layer=self.output_layer,
                     output_weight=output_weight,

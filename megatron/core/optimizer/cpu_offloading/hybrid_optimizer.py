@@ -249,6 +249,12 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         return cpu_optimizers
 
     def _get_sub_optimizer_param_groups(self, offload_fraction: float):
+        import warnings
+
+        warnings.warn(
+            "CPU offload optimizer init can be very slow (potentially minutes) for "
+            "large MoE models due to per-parameter pinned-memory allocation and H2D copies."
+        )
         params = []
         for group in self.param_groups:
             params.extend(group["params"])
