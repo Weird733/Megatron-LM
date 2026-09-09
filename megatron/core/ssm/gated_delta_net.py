@@ -943,6 +943,7 @@ def get_parameter_local_cp(
     """
 
     cp_size = cp_group.size() if cp_group is not None else 1
+    cp_rank = cp_group.rank() if cp_group is not None else 0
 
     # No need to split if CP size is 1.
     if cp_size == 1:
